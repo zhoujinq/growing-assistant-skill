@@ -15,14 +15,17 @@ def write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="./assistant")
     ap.add_argument("--name", default="My Assistant")
     ap.add_argument("--force", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     root = Path(args.root).expanduser().resolve()
+    if root.is_file():
+        print(f"REFUSE: {root} is a file, not a directory.")
+        return 2
     if root.exists() and any(root.iterdir()) and not args.force:
         print(f"REFUSE: {root} is not empty. Use --force to overwrite.")
         return 2
@@ -50,7 +53,8 @@ def main() -> int:
 
     profile = root / "PROFILE.md"
     text = profile.read_text(encoding="utf-8")
-    profile.write_text(f"# PROFILE — {args.name}\n\n" + text.split("\n", 1)[1], encoding="utf-8")
+    body = text.split("\n", 1)[1] if "\n" in text else ""
+    profile.write_text(f"# PROFILE — {args.name}\n\n" + body, encoding="utf-8")
 
     print(f"OK: {root}")
     print("Next:")

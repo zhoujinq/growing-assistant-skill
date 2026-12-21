@@ -82,6 +82,13 @@ skills/growing-assistant/
 └─ examples/          # resume review, weekly review
 ```
 
+## Tests
+
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
+node --test tests/*.test.mjs
+```
+
 ## Design notes
 
 - **Lab1** (GSE 2026): a personal assistant needs a personal database, one composed workflow, and corrections saved as readable files.

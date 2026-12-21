@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -12,10 +13,14 @@ PROFILE_SECTIONS = ["## Who", "## Goals", "## Privacy"]
 WORKFLOW_SECTIONS = ["## Inputs", "## Steps", "## Output", "## Acceptance", "## Stop"]
 
 
-def main() -> int:
+def has_heading(text: str, heading: str) -> bool:
+    return bool(re.search(rf"(?m)^{re.escape(heading)}(?:\s|$)", text))
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="./assistant")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     root = Path(args.root).expanduser().resolve()
 
     errors: list[str] = []
@@ -23,6 +28,9 @@ def main() -> int:
 
     if not root.exists():
         print(f"FAIL: {root} does not exist")
+        return 2
+    if not root.is_dir():
+        print(f"FAIL: {root} is not a directory")
         return 2
 
     for name in REQUIRED_FILES:
@@ -33,18 +41,21 @@ def main() -> int:
         if not (root / name).is_dir():
             errors.append(f"missing dir: {name}/")
 
-    profile = (root / "PROFILE.md").read_text(encoding="utf-8") if (root / "PROFILE.md").exists() else ""
+    profile_path = root / "PROFILE.md"
+    profile = profile_path.read_text(encoding="utf-8") if profile_path.is_file() else ""
     for sec in PROFILE_SECTIONS:
-        if sec not in profile:
+        if not has_heading(profile, sec):
             errors.append(f"PROFILE.md missing section: {sec}")
 
-    rules = (root / "RULES.md").read_text(encoding="utf-8") if (root / "RULES.md").exists() else ""
-    if "## R-" not in rules:
+    rules_path = root / "RULES.md"
+    rules = rules_path.read_text(encoding="utf-8") if rules_path.is_file() else ""
+    if not re.search(r"(?m)^## R-", rules):
         warnings.append("RULES.md has no numbered rule yet (G0 can pass, G3 cannot)")
 
-    workflow = (root / "WORKFLOW.md").read_text(encoding="utf-8") if (root / "WORKFLOW.md").exists() else ""
+    workflow_path = root / "WORKFLOW.md"
+    workflow = workflow_path.read_text(encoding="utf-8") if workflow_path.is_file() else ""
     for sec in WORKFLOW_SECTIONS:
-        if sec not in workflow:
+        if not has_heading(workflow, sec):
             errors.append(f"WORKFLOW.md missing section: {sec}")
 
     evals = list((root / "evals").glob("*.md")) if (root / "evals").is_dir() else []
