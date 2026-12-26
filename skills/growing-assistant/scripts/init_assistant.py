@@ -54,28 +54,55 @@ def escapes_root(root: Path, path: Path) -> bool:
     return False
 
 
-def atomic_write(path: Path, data: bytes) -> None:
-    """Write bytes via a temp file in the same directory, then replace the path.
+def default_file_mode() -> int:
+    """Mode a normally created file gets under the current umask (0666 & ~umask)."""
+    current = os.umask(0)
+    os.umask(current)
+    return 0o666 & ~current
 
-    os.replace swaps the directory entry, so a symlink at `path` is replaced
-    instead of being followed.
+
+def stage_write(path: Path, data: bytes, mode: int) -> str:
+    """Write bytes to a temp file beside `path` and return the temp path.
+
+    The caller swaps it in with os.replace, which replaces the directory
+    entry, so a symlink at `path` is replaced instead of being followed.
     """
     fd, tmp = tempfile.mkstemp(prefix=".ga-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.replace(tmp, path)
+        # mkstemp creates 0600; use the mode a normal open() would give.
+        os.chmod(tmp, mode)
     except Exception:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+    return tmp
+
+
+def write_all(files: list[tuple[Path, bytes]]) -> None:
+    """Stage every file first, then swap them in, so a failure while staging
+    (for example an unwritable directory) leaves existing files untouched."""
+    mode = default_file_mode()
+    staged: list[tuple[str, Path]] = []
+    try:
+        for path, data in files:
+            staged.append((stage_write(path, data, mode), path))
+        while staged:
+            tmp, path = staged[0]
+            os.replace(tmp, path)
+            staged.pop(0)
+    finally:
+        for tmp, _ in staged:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def preflight(root: Path) -> str | None:
-    if root.is_symlink() and not root.exists():
-        return f"REFUSE: {root} is a broken symlink."
     if root.exists() and not root.is_dir():
         return f"REFUSE: {root} is a file, not a directory."
 
@@ -97,6 +124,30 @@ def preflight(root: Path) -> str | None:
             return f"REFUSE: {parent} exists and is not a directory."
         if parent.is_symlink() or (path.exists() and escapes_root(root, path)):
             return f"REFUSE: {path} resolves outside {root}."
+
+    # Every directory that will receive a file (or a new subdirectory) must be
+    # writable before anything is written, so --force cannot partially overwrite.
+    targets: set[Path] = set()
+    if root.exists():
+        targets.add(root)
+    else:
+        ancestor = root.parent
+        while not ancestor.exists() and ancestor != ancestor.parent:
+            ancestor = ancestor.parent
+        targets.add(ancestor)
+    for name in DIRS:
+        path = root / name
+        if path.is_dir():
+            targets.add(path)
+    for name in [*TEMPLATE_FILES, *GENERATED]:
+        parent = (root / name).parent
+        if parent.exists():
+            targets.add(parent)
+    for directory in sorted(targets):
+        if not directory.is_dir():
+            return f"REFUSE: {directory} exists and is not a directory."
+        if not os.access(directory, os.W_OK | os.X_OK):
+            return f"REFUSE: {directory} is not writable."
     return None
 
 
@@ -122,7 +173,11 @@ def main(argv: list[str] | None = None) -> int:
         return refuse("REFUSE: --name must be a single non-empty line.")
 
     try:
-        root = Path(args.root).expanduser().resolve()
+        requested = Path(args.root).expanduser()
+        # resolve() follows symlinks, so check the unresolved path first.
+        if requested.is_symlink():
+            return refuse(f"REFUSE: {requested} is a symlink; refusing to write through it.")
+        root = requested.resolve()
         problem = preflight(root)
         if problem:
             return refuse(problem)
@@ -132,20 +187,18 @@ def main(argv: list[str] | None = None) -> int:
         return refuse(f"REFUSE: could not inspect workspace: {exc.strerror or exc}")
 
     try:
+        templates = {filename: template_bytes(filename) for filename in TEMPLATE_FILES}
+        profile_text = templates["PROFILE.md"].decode("utf-8")
+        body = profile_text.split("\n", 1)[1] if "\n" in profile_text else ""
+        templates["PROFILE.md"] = f"# PROFILE — {name}\n\n{body}".encode("utf-8")
+
         root.mkdir(parents=True, exist_ok=True)
         for dirname in DIRS:
             (root / dirname).mkdir(exist_ok=True)
 
-        for filename in TEMPLATE_FILES:
-            atomic_write(root / filename, template_bytes(filename))
-
-        for rel, text in GENERATED.items():
-            atomic_write(root / rel, text.encode("utf-8"))
-
-        profile = root / "PROFILE.md"
-        text = profile.read_text(encoding="utf-8")
-        body = text.split("\n", 1)[1] if "\n" in text else ""
-        atomic_write(profile, f"# PROFILE — {name}\n\n{body}".encode("utf-8"))
+        files = [(root / filename, data) for filename, data in templates.items()]
+        files.extend((root / rel, text.encode("utf-8")) for rel, text in GENERATED.items())
+        write_all(files)
     except UnicodeDecodeError:
         return refuse("REFUSE: PROFILE.md template is not valid UTF-8.")
     except OSError as exc:

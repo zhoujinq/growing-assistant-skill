@@ -247,6 +247,26 @@ test('E2E: demo page renders cleanly on desktop & mobile with 0 errors and worki
     assert.equal(mobileNav.visible, true);
     assert.equal(mobileNav.overflow, false);
 
+    // Mobile anchor clearance: wrapped sticky header must not cover anchored sections.
+    for (const width of [390, 320]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: true }, sessionId);
+      await new Promise(r => setTimeout(r, 200));
+      for (const id of ['loop', 'install']) {
+        await evalJs(`window.scrollTo(0, 0)`);
+        await evalJs(`document.querySelector('.nav-links a[href="#${id}"]').click()`);
+        await new Promise(r => setTimeout(r, 900));
+        const pos = await evalJs(`({
+          top: document.getElementById('${id}').getBoundingClientRect().top,
+          header: document.querySelector('header').getBoundingClientRect().bottom,
+          hash: location.hash,
+          overflow: document.documentElement.scrollWidth > window.innerWidth
+        })`);
+        assert.equal(pos.hash, '#' + id);
+        assert.ok(pos.top + 1 >= pos.header, `${width}px: #${id} hidden under sticky header: top ${pos.top} < header bottom ${pos.header}`);
+        assert.equal(pos.overflow, false, `${width}px: horizontal overflow after jumping to #${id}`);
+      }
+    }
+
     assert.deepEqual(consoleErrors, []);
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(badResponses, []);

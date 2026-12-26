@@ -286,5 +286,193 @@ class GrowingAssistantTests(unittest.TestCase):
         self.assertNotIn("Traceback", lint.stderr)
 
 
+class ReviewRound1RegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = pathlib.Path(self.tmp.name)
+        self.root = self.base / "assistant"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def init(self):
+        res = run_py(INIT, "--root", str(self.root))
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def lint_profile(self, text: str) -> subprocess.CompletedProcess:
+        (self.root / "PROFILE.md").write_text(text, encoding="utf-8")
+        return run_py(LINT, "--root", str(self.root))
+
+    def assert_profile_passes(self, text: str):
+        res = self.lint_profile(text)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("missing section", res.stdout)
+
+    def assert_profile_missing(self, text: str, section: str = "## Who"):
+        res = self.lint_profile(text)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn(f"PROFILE.md missing section: {section}", res.stdout)
+
+    # P1-1: `<!--` inside a fence or inline code span must not swallow later headings.
+    def test_comment_marker_inside_fence_keeps_later_headings(self):
+        self.init()
+        self.assert_profile_passes(
+            "# PROFILE\n\n```md\n<!--\n```\n\n## Who\n## Goals\n## Privacy\n"
+        )
+        self.assert_profile_passes(
+            "# PROFILE\n\n~~~\n<!-- hidden?\n~~~\n\n## Who\n## Goals\n## Privacy\n"
+        )
+
+    def test_comment_marker_inside_inline_code_keeps_later_headings(self):
+        self.init()
+        self.assert_profile_passes(
+            "# PROFILE\n\nUse `<!--` to open a comment.\n\n## Who\n## Goals\n## Privacy\n"
+        )
+        self.assert_profile_passes(
+            "# PROFILE\n\n`<!--` and `-->`\n\n## Who\n## Goals\n## Privacy\n"
+        )
+        # A code span may cross a line break inside a paragraph.
+        self.assert_profile_passes(
+            "# PROFILE\n\nspan `a\nx <!--` end\n\n## Who\n## Goals\n## Privacy\n"
+        )
+        # Headings inside a real comment are still ignored.
+        self.assert_profile_missing("# PROFILE\n\n<!--\n## Who\n## Goals\n## Privacy\n-->\n")
+
+    # P1-2: a closing fence may only be followed by spaces or tabs.
+    def test_fence_with_info_string_does_not_close_fence(self):
+        self.init()
+        self.assert_profile_missing(
+            "# PROFILE\n\n```\n```python\n## Who\n## Goals\n## Privacy\n```\n"
+        )
+        self.assert_profile_missing(
+            "# PROFILE\n\n~~~\n~~~ still code\n## Who\n## Goals\n## Privacy\n~~~\n"
+        )
+        self.assert_profile_missing(
+            "# PROFILE\n\n````\n```\n## Who\n## Goals\n## Privacy\n````\n"
+        )
+        # A closing fence followed only by spaces/tabs still closes.
+        self.assert_profile_passes(
+            "# PROFILE\n\n```\n## nothing\n```  \t\n\n## Who\n## Goals\n## Privacy\n"
+        )
+
+    # P1-3: a comment before `## Who` on the same line must not create a heading.
+    def test_comment_prefix_does_not_turn_text_into_heading(self):
+        self.init()
+        self.assert_profile_missing(
+            "# PROFILE\n\n<!-- x --> ## Who\n<!-- x --> ## Goals\n<!-- x --> ## Privacy\n"
+        )
+        self.assert_profile_missing("# PROFILE\n\n  <!-- x -->## Who\n## Goals\n## Privacy\n")
+        self.assert_profile_missing("# PROFILE\n\n<!--\n-->## Who\n## Goals\n## Privacy\n")
+        self.assert_profile_missing("# PROFILE\n\ntext <!--\n-->## Who\n## Goals\n## Privacy\n")
+        # A comment on its own line(s) does not hide a heading on the next line.
+        self.assert_profile_passes("# PROFILE\n\n<!-- x -->\n## Who\n## Goals\n## Privacy\n")
+        self.assert_profile_passes("# PROFILE\n\n<!--\nnote\n-->\n## Who\n## Goals\n## Privacy\n")
+        self.assert_profile_passes("# PROFILE\n\n## Who <!-- note -->\n## Goals\n## Privacy\n")
+
+    # P2-4: a symlink given as --root is refused before it is resolved.
+    def test_init_refuses_symlink_root(self):
+        broken = self.base / "broken-root"
+        broken.symlink_to(self.base / "does-not-exist")
+        res = run_py(INIT, "--root", str(broken))
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("symlink", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertTrue(broken.is_symlink())
+        self.assertFalse((self.base / "does-not-exist").exists())
+
+        target = self.base / "elsewhere"
+        target.mkdir()
+        link = self.base / "linked-root"
+        link.symlink_to(target)
+        res = run_py(INIT, "--root", str(link), "--force")
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("symlink", res.stderr)
+        self.assertEqual(list(target.iterdir()), [])
+
+    # P2-5: --force must not partially overwrite when a destination dir is unwritable.
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "permission bits are not enforced")
+    def test_init_force_does_not_partially_overwrite_unwritable_dir(self):
+        self.init()
+        markers = {
+            "PROFILE.md": "# PROFILE — keep me\n",
+            "RULES.md": "# RULES keep me\n",
+            "WORKFLOW.md": "# WORKFLOW keep me\n",
+            "docs/README.md": "# Docs keep me\n",
+        }
+        for rel, text in markers.items():
+            (self.root / rel).write_text(text, encoding="utf-8")
+        docs = self.root / "docs"
+        os.chmod(docs, 0o555)
+        try:
+            res = run_py(INIT, "--root", str(self.root), "--force", "--name", "Changed")
+            leftovers = [p.name for p in self.root.rglob(".ga-*")]
+        finally:
+            os.chmod(docs, 0o755)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("REFUSE", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        for rel, text in markers.items():
+            self.assertEqual((self.root / rel).read_text(encoding="utf-8"), text, rel)
+        self.assertEqual(leftovers, [])
+
+    # P2-6: created files use 0666 & ~umask, not mkstemp's 0600.
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_init_respects_umask_for_file_modes(self):
+        for mask in (0o022, 0o027, 0o077):
+            target = self.base / f"umask-{mask:03o}"
+            res = subprocess.run(
+                [sys.executable, str(INIT), "--root", str(target)],
+                text=True,
+                capture_output=True,
+                preexec_fn=lambda m=mask: os.umask(m),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            expected = 0o666 & ~mask
+            for rel in ("PROFILE.md", "RULES.md", "docs/README.md", ".gitignore"):
+                mode = (target / rel).stat().st_mode & 0o777
+                self.assertEqual(mode, expected, f"{rel} under umask {mask:03o}: {mode:o}")
+
+    # P2-8: secret scan skips .git and symlinks, flags secret filenames, warns on unreadable dirs.
+    def test_lint_secret_scan_skips_git_dir_and_symlinks(self):
+        self.init()
+        git_dir = self.root / ".git"
+        git_dir.mkdir()
+        (git_dir / "config.md").write_text("AKIAIOSFODNN7EXAMPLE\n", encoding="utf-8")
+        (self.root / "private" / "note.md").write_text("AKIAIOSFODNN7EXAMPLE\n", encoding="utf-8")
+        (self.root / "docs" / "leak.md").symlink_to(self.root / "private" / "note.md")
+        (self.root / "linked-private").symlink_to(self.root / "private")
+        res = run_py(LINT, "--root", str(self.root))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("possible secret", res.stdout)
+
+    def test_lint_secret_scan_flags_secret_filenames(self):
+        self.init()
+        for rel in (".env", "docs/.env.local", "docs/server.pem", "docs/tls.key"):
+            (self.root / rel).write_text("placeholder\n", encoding="utf-8")
+        (self.root / "docs" / ".env.example").write_text("TOKEN=\n", encoding="utf-8")
+        (self.root / "private" / ".env").write_text("placeholder\n", encoding="utf-8")
+        res = run_py(LINT, "--root", str(self.root))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for rel in (".env", "docs/.env.local", "docs/server.pem", "docs/tls.key"):
+            self.assertIn(f"possible secret file {rel} ", res.stdout)
+        self.assertNotIn(".env.example", res.stdout)
+        self.assertNotIn("private/.env", res.stdout)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "permission bits are not enforced")
+    def test_lint_secret_scan_warns_on_unreadable_directory(self):
+        self.init()
+        locked = self.root / "docs" / "locked"
+        locked.mkdir()
+        (locked / "note.md").write_text("AKIAIOSFODNN7EXAMPLE\n", encoding="utf-8")
+        os.chmod(locked, 0)
+        try:
+            res = run_py(LINT, "--root", str(self.root))
+        finally:
+            os.chmod(locked, 0o755)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("cannot scan directory docs/locked", res.stdout)
+        self.assertNotIn("Traceback", res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -33,28 +34,154 @@ def configure_stdio() -> None:
             pass
 
 
+PLACEHOLDER = "\x00"
+_FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+
+
+def _line_end(text: str, pos: int) -> int:
+    nl = text.find("\n", pos)
+    return len(text) if nl == -1 else nl
+
+
+def _fence_open(line: str) -> tuple[str, int] | None:
+    m = _FENCE_RE.match(line)
+    if not m:
+        return None
+    marker, info = m.group(2), m.group(3)
+    # A backtick fence's info string may not contain backticks.
+    if marker[0] == "`" and "`" in info:
+        return None
+    return marker[0], len(marker)
+
+
+def _fence_close(line: str, char: str, length: int) -> bool:
+    m = _FENCE_RE.match(line)
+    if not m:
+        return False
+    marker, rest = m.group(2), m.group(3)
+    # CommonMark: same character, at least as long, and only spaces/tabs after it.
+    return marker[0] == char and len(marker) >= length and rest.strip(" \t") == ""
+
+
+def _blank_line(line: str) -> bool:
+    return line.strip(" \t") == ""
+
+
+def _starts_html_comment(line: str) -> bool:
+    stripped = line.lstrip(" ")
+    return len(line) - len(stripped) <= 3 and stripped.startswith("<!--")
+
+
+def _code_span_end(text: str, start: int, run: int) -> int | None:
+    """Return index just past the closing backtick run of a code span, if any.
+
+    The search stops at a blank line, or at a later line that starts a fence or
+    an HTML comment block, because those end the paragraph.
+    """
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line_start = i + 1
+            line = text[line_start:_line_end(text, line_start)]
+            if _blank_line(line) or _fence_open(line) or _starts_html_comment(line):
+                return None
+            i += 1
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            if j - i == run:
+                return j
+            i = j
+            continue
+        i += 1
+    return None
+
+
+def _escaped(text: str, pos: int) -> bool:
+    backslashes = 0
+    k = pos - 1
+    while k >= 0 and text[k] == "\\":
+        backslashes += 1
+        k -= 1
+    return backslashes % 2 == 1
+
+
 def visible_markdown(text: str) -> str:
-    """Drop a leading BOM, HTML comments, and fenced code blocks."""
+    """Drop a leading BOM, HTML comments, and fenced code blocks.
+
+    Fences, inline code spans, and HTML comments are recognised in one
+    left-to-right pass, so `<!--` inside a fence or code span is literal.
+    A removed comment leaves a non-whitespace placeholder, so text that
+    followed the comment on the same line cannot become a heading.
+    Newlines inside comments are kept so later lines keep their position.
+    """
     if text.startswith("\ufeff"):
         text = text[1:]
-    text = re.sub(r"<!--.*?(?:-->|$)", "", text, flags=re.S)
-    kept: list[str] = []
-    fence: str | None = None
-    for line in text.splitlines():
-        stripped = line.lstrip(" ")
-        indent = len(line) - len(stripped)
-        match = re.match(r"(`{3,}|~{3,})", stripped) if indent <= 3 else None
-        if fence is not None:
-            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence):
-                fence = None
-            kept.append("")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    at_line_start = True
+    fence: tuple[str, int] | None = None
+
+    while i < n:
+        if at_line_start:
+            end = _line_end(text, i)
+            line = text[i:end]
+            if fence is not None:
+                if _fence_close(line, fence[0], fence[1]):
+                    fence = None
+                out.append("\n" if end < n else "")
+                i = end + 1
+                continue
+            opened = _fence_open(line)
+            if opened is not None:
+                fence = opened
+                out.append("\n" if end < n else "")
+                i = end + 1
+                continue
+
+        ch = text[i]
+
+        if ch == "`" and not _escaped(text, i):
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            close = _code_span_end(text, j, j - i)
+            if close is not None:
+                out.append(text[i:close])
+                at_line_start = False
+                i = close
+                continue
+            out.append(text[i:j])
+            at_line_start = False
+            i = j
             continue
-        if match:
-            fence = match.group(1)
-            kept.append("")
+
+        if text.startswith("<!--", i):
+            close = text.find("-->", i + 4)
+            stop = n if close == -1 else close + 3
+            if close != -1 and "\n" in text[i:close]:
+                # The closing --> sits before that text on its line, so the text
+                # was never at the start of the line and is not a heading.
+                stop = _line_end(text, stop)
+            out.append(PLACEHOLDER)
+            out.append("\n" * text.count("\n", i, stop))
+            # A comment ending right before a newline leaves the next line at its start.
+            at_line_start = stop < n and text[stop - 1] == "\n"
+            i = stop
             continue
-        kept.append(line)
-    return "\n".join(kept)
+
+        out.append(ch)
+        at_line_start = ch == "\n"
+        i += 1
+
+    return "".join(out)
 
 
 def has_heading(text: str, heading: str) -> bool:
@@ -75,25 +202,68 @@ def read_markdown(path: Path) -> tuple[str | None, str | None]:
         return None, f"{path.name} is not valid UTF-8"
 
 
+SECRET_FILENAMES = {".env"}
+SECRET_FILENAME_PREFIXES = (".env.",)
+SECRET_FILENAME_SUFFIXES = (".pem", ".key")
+# Template files that document variable names without holding real values.
+SECRET_FILENAME_EXCEPTIONS = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+
+
+def is_secret_filename(name: str) -> bool:
+    lower = name.lower()
+    if lower in SECRET_FILENAME_EXCEPTIONS:
+        return False
+    return (
+        lower in SECRET_FILENAMES
+        or lower.startswith(SECRET_FILENAME_PREFIXES)
+        or lower.endswith(SECRET_FILENAME_SUFFIXES)
+    )
+
+
 def secret_warnings(root: Path) -> list[str]:
+    """Scan workspace files for likely secrets without following symlinks."""
     warnings: list[str] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in SCAN_SUFFIXES:
-            continue
+
+    def onerror(exc: OSError) -> None:
+        target = Path(exc.filename) if exc.filename else root
         try:
-            rel = path.relative_to(root)
+            rel = target.relative_to(root).as_posix()
         except ValueError:
-            continue
-        if rel.parts and rel.parts[0] == "private":
-            continue
-        try:
-            if path.stat().st_size > MAX_SCAN_BYTES:
+            rel = str(target)
+        warnings.append(f"cannot scan directory {rel}: {exc.strerror or exc}")
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=onerror):
+        current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            child = current / dirname
+            if dirname == ".git" or child.is_symlink():
                 continue
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if any(pattern.search(text) for pattern in SECRET_PATTERNS):
-            warnings.append(f"possible secret in {rel.as_posix()} (move secrets to private/)")
+            if child.relative_to(root).parts[0] == "private":
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for name in sorted(filenames):
+            path = current / name
+            if name == ".git" or path.is_symlink() or not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if rel.parts[0] == "private" or ".git" in rel.parts:
+                continue
+            if is_secret_filename(name):
+                warnings.append(f"possible secret file {rel.as_posix()} (move secrets to private/)")
+                continue
+            if path.suffix.lower() not in SCAN_SUFFIXES:
+                continue
+            try:
+                if path.stat().st_size > MAX_SCAN_BYTES:
+                    continue
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if any(pattern.search(text) for pattern in SECRET_PATTERNS):
+                warnings.append(f"possible secret in {rel.as_posix()} (move secrets to private/)")
     return warnings
 
 

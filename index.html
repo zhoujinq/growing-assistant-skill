@@ -153,6 +153,8 @@
     .steps,.compare,.notes,.kpis{grid-template-columns:1fr}
     .nav-inner{height:auto;min-height:62px;flex-wrap:wrap;padding:10px 0}
     .nav-links{display:flex;flex-wrap:wrap;gap:8px 14px;justify-content:flex-end}
+    /* Wrapped sticky header is taller on phones; keep anchored sections below it. */
+    section[id],main[id]{scroll-margin-top:124px}
     .term-body{min-height:360px;font-size:11.5px}
     section{padding:56px 0}
   }
