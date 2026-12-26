@@ -13,7 +13,23 @@ LINT = SKILL / "scripts" / "lint_assistant.py"
 
 
 def run(args: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, *args], text=True, capture_output=True)
+    return subprocess.run(
+        [sys.executable, *args],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+    )
+
+
+def fail(label: str, proc: subprocess.CompletedProcess | None = None) -> int:
+    if proc is not None:
+        if proc.stdout:
+            print(proc.stdout, end="")
+        if proc.stderr:
+            print(proc.stderr, end="", file=sys.stderr)
+    print(f"SELFTEST: FAIL ({label})", file=sys.stderr)
+    return 1
 
 
 def main() -> int:
@@ -21,23 +37,24 @@ def main() -> int:
         root = Path(td) / "assistant"
         p = run([str(INIT), "--root", str(root), "--name", "Selftest"])
         if p.returncode != 0:
-            print(p.stdout)
-            print(p.stderr)
-            print("SELFTEST: FAIL (init)")
-            return 1
+            return fail("init", p)
 
         required = ["PROFILE.md", "RULES.md", "WORKFLOW.md", "memory", "docs", "workflows", "evals", "output", "skills", "private"]
         for name in required:
             if not (root / name).exists():
-                print(f"SELFTEST: FAIL (missing {name})")
-                return 1
+                return fail(f"missing {name}")
+
+        profile = (root / "PROFILE.md").read_text(encoding="utf-8")
+        if not profile.startswith("# PROFILE — Selftest\n"):
+            return fail("profile name")
+
+        refused = run([str(INIT), "--root", str(root), "--name", "   "])
+        if refused.returncode != 2:
+            return fail("blank name was accepted", refused)
 
         p = run([str(LINT), "--root", str(root)])
         if p.returncode != 0:
-            print(p.stdout)
-            print(p.stderr)
-            print("SELFTEST: FAIL (lint bootstrap)")
-            return 1
+            return fail("lint bootstrap", p)
 
         # Simulate G3: one rule, one eval, one output.
         with (root / "RULES.md").open("a", encoding="utf-8") as f:
@@ -49,10 +66,9 @@ def main() -> int:
 
         p = run([str(LINT), "--root", str(root)])
         if p.returncode != 0:
-            print(p.stdout)
-            print(p.stderr)
-            print("SELFTEST: FAIL (lint grow)")
-            return 1
+            return fail("lint grow", p)
+        if "WARN:" in p.stdout:
+            return fail("lint grow warnings", p)
 
     print("SELFTEST: PASS")
     return 0

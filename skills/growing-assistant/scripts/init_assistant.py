@@ -3,58 +3,153 @@
 from __future__ import annotations
 
 import argparse
-import shutil
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 
+DIRS = ["memory", "docs", "workflows", "evals", "output", "skills", "private"]
+TEMPLATE_FILES = ["PROFILE.md", "RULES.md", "WORKFLOW.md", "EVAL.md"]
+GENERATED = {
+    "memory/open-loops.md": "# Open loops\n\n- \n",
+    "docs/README.md": "# Docs\n\nPut read-only source material here. Cite by path#heading or path:line.\n",
+    "skills/README.md": "# Skills\n\nDistilled standalone skills live here, one folder per skill.\n",
+    "output/.gitkeep": "",
+    "private/.gitkeep": "",
+    ".gitignore": "private/\noutput/*\n!output/.gitkeep\n__pycache__/\n*.pyc\n.DS_Store\n",
+}
 
-def write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+
+def configure_stdio() -> None:
+    # A non-UTF-8 console must not crash after the workspace was written.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="backslashreplace")
+        except (OSError, ValueError):
+            pass
+
+
+def refuse(message: str) -> int:
+    print(message, file=sys.stderr)
+    return 2
+
+
+def normalize_name(name: str) -> str | None:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return None
+    cleaned = " ".join(name.split())
+    return cleaned or None
+
+
+def escapes_root(root: Path, path: Path) -> bool:
+    try:
+        path.resolve().relative_to(root)
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    """Write bytes via a temp file in the same directory, then replace the path.
+
+    os.replace swaps the directory entry, so a symlink at `path` is replaced
+    instead of being followed.
+    """
+    fd, tmp = tempfile.mkstemp(prefix=".ga-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def preflight(root: Path) -> str | None:
+    if root.is_symlink() and not root.exists():
+        return f"REFUSE: {root} is a broken symlink."
+    if root.exists() and not root.is_dir():
+        return f"REFUSE: {root} is a file, not a directory."
+
+    for name in DIRS:
+        path = root / name
+        if path.is_symlink():
+            return f"REFUSE: {path} is a symlink; refusing to write through it."
+        if path.exists() and not path.is_dir():
+            return f"REFUSE: {path} exists and is not a directory."
+
+    for name in [*TEMPLATE_FILES, *GENERATED]:
+        path = root / name
+        if path.is_symlink():
+            return f"REFUSE: {path} is a symlink; refusing to write through it."
+        if path.exists() and path.is_dir():
+            return f"REFUSE: {path} exists and is a directory."
+        parent = path.parent
+        if parent != root and parent.exists() and not parent.is_dir():
+            return f"REFUSE: {parent} exists and is not a directory."
+        if parent.is_symlink() or (path.exists() and escapes_root(root, path)):
+            return f"REFUSE: {path} resolves outside {root}."
+    return None
+
+
+def template_bytes(name: str) -> bytes:
+    src = TEMPLATES / name
+    if src.is_file():
+        return src.read_bytes()
+    return f"# {name[:-3]}\n".encode("utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser()
+    configure_stdio()
+    ap = argparse.ArgumentParser(description="Scaffold a Growing Assistant workspace.")
     ap.add_argument("--root", default="./assistant")
     ap.add_argument("--name", default="My Assistant")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
 
-    root = Path(args.root).expanduser().resolve()
-    if root.is_file():
-        print(f"REFUSE: {root} is a file, not a directory.")
-        return 2
-    if root.exists() and any(root.iterdir()) and not args.force:
-        print(f"REFUSE: {root} is not empty. Use --force to overwrite.")
-        return 2
+    if not args.root.strip():
+        return refuse("REFUSE: --root is empty.")
+    name = normalize_name(args.name)
+    if name is None:
+        return refuse("REFUSE: --name must be a single non-empty line.")
 
-    root.mkdir(parents=True, exist_ok=True)
-    for d in ["memory", "docs", "workflows", "evals", "output", "skills", "private"]:
-        (root / d).mkdir(exist_ok=True)
+    try:
+        root = Path(args.root).expanduser().resolve()
+        problem = preflight(root)
+        if problem:
+            return refuse(problem)
+        if root.exists() and any(root.iterdir()) and not args.force:
+            return refuse(f"REFUSE: {root} is not empty. Use --force to overwrite.")
+    except OSError as exc:
+        return refuse(f"REFUSE: could not inspect workspace: {exc.strerror or exc}")
 
-    for name in ["PROFILE.md", "RULES.md", "WORKFLOW.md", "EVAL.md"]:
-        src = TEMPLATES / name
-        if src.exists():
-            shutil.copyfile(src, root / name)
-        else:
-            write(root / name, f"# {name[:-3]}\n")
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        for dirname in DIRS:
+            (root / dirname).mkdir(exist_ok=True)
 
-    write(root / "memory" / "open-loops.md", "# Open loops\n\n- \n")
-    write(root / "docs" / "README.md", "# Docs\n\nPut read-only source material here. Cite by path#heading or path:line.\n")
-    write(root / "skills" / "README.md", "# Skills\n\nDistilled standalone skills live here, one folder per skill.\n")
-    write(root / "output" / ".gitkeep", "")
-    write(root / "private" / ".gitkeep", "")
-    write(
-        root / ".gitignore",
-        "private/\noutput/*\n!output/.gitkeep\n__pycache__/\n*.pyc\n.DS_Store\n",
-    )
+        for filename in TEMPLATE_FILES:
+            atomic_write(root / filename, template_bytes(filename))
 
-    profile = root / "PROFILE.md"
-    text = profile.read_text(encoding="utf-8")
-    body = text.split("\n", 1)[1] if "\n" in text else ""
-    profile.write_text(f"# PROFILE — {args.name}\n\n" + body, encoding="utf-8")
+        for rel, text in GENERATED.items():
+            atomic_write(root / rel, text.encode("utf-8"))
+
+        profile = root / "PROFILE.md"
+        text = profile.read_text(encoding="utf-8")
+        body = text.split("\n", 1)[1] if "\n" in text else ""
+        atomic_write(profile, f"# PROFILE — {name}\n\n{body}".encode("utf-8"))
+    except UnicodeDecodeError:
+        return refuse("REFUSE: PROFILE.md template is not valid UTF-8.")
+    except OSError as exc:
+        return refuse(f"REFUSE: could not write workspace: {exc.strerror or exc}")
 
     print(f"OK: {root}")
     print("Next:")

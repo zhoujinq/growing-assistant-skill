@@ -31,6 +31,17 @@
     background-size:48px 48px;
   }
   a{color:inherit;text-decoration:none}
+  :focus-visible{outline:2px solid var(--lime);outline-offset:3px}
+  .skip-link{
+    position:absolute;left:12px;top:-48px;z-index:40;background:var(--lime);color:#0a0c0d;
+    padding:8px 12px;border-radius:6px;font-family:var(--mono);font-size:12px;
+  }
+  .skip-link:focus{top:12px}
+  section[id],main[id]{scroll-margin-top:78px}
+  .sr-only{
+    position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+    clip:rect(0,0,0,0);white-space:nowrap;border:0;
+  }
   .wrap{width:min(1180px,calc(100% - 40px));margin:0 auto}
   .mono{font-family:var(--mono)}
   .muted{color:var(--muted)}
@@ -140,18 +151,25 @@
     .wrap{width:min(100% - 28px,1180px)}
     .hero{padding:56px 0 40px}
     .steps,.compare,.notes,.kpis{grid-template-columns:1fr}
-    .nav-links{display:none}
+    .nav-inner{height:auto;min-height:62px;flex-wrap:wrap;padding:10px 0}
+    .nav-links{display:flex;flex-wrap:wrap;gap:8px 14px;justify-content:flex-end}
     .term-body{min-height:360px;font-size:11.5px}
     section{padding:56px 0}
+  }
+  @media (prefers-reduced-motion:reduce){
+    html{scroll-behavior:auto}
+    .cursor{animation:none}
+    .step{transition:none}
   }
 </style>
 </head>
 <body>
+<a class="skip-link" href="#top">跳到主要内容</a>
 
 <header class="nav">
   <div class="wrap nav-inner">
     <a class="brand" href="#top"><span class="dot"></span> 成长助手 <span class="muted">/ growing-assistant v0.1.0</span></a>
-    <nav class="nav-links">
+    <nav class="nav-links" aria-label="页面导航">
       <a href="#loop">循环</a>
       <a href="#before-after">前后对比</a>
       <a href="#inside">内部结构</a>
@@ -196,11 +214,11 @@
         <p>每一步都留下一个文件。没落到磁盘上，就等于不存在。整套东西就靠这个。</p>
       </div>
       <div class="steps" id="steps">
-        <div class="step active" data-step="1"><div class="n">01 / 档案</div><h3>先问，不要猜</h3><p>你是谁、要什么、哪件事每周重复、做完什么样、哪些不能看。5–8 个问题，一次一个。</p></div>
-        <div class="step" data-step="2"><div class="n">02 / 工作区</div><h3>给它一张桌子</h3><p><code>PROFILE.md</code>、<code>RULES.md</code>、<code>memory/</code>、<code>docs/</code>、<code>evals/</code>。本地、可读、能进 Git。</p></div>
-        <div class="step" data-step="3"><div class="n">03 / 首跑</div><h3>做一件真事</h3><p>一个产物、一份证据、一段交接。不要“我给你一个计划”的表演。</p></div>
-        <div class="step" data-step="4"><div class="n">04 / 纠正</div><h3>让它记住</h3><p>“这不对”要变成一条编号规则 + 一个评测案例，而不是一句一次性的道歉。</p></div>
-        <div class="step" data-step="5"><div class="n">05 / 努力档</div><h3>选预算</h3><p><code>low</code> / <code>medium</code> / <code>high</code>。高档等于多检查，不是多写字。</p></div>
+        <div class="step active" data-step="1" role="button" tabindex="0" aria-pressed="true"><div class="n">01 / 档案</div><h3>先问，不要猜</h3><p>你是谁、要什么、哪件事每周重复、做完什么样、哪些不能看。5–8 个问题，一次一个。</p></div>
+        <div class="step" data-step="2" role="button" tabindex="0" aria-pressed="false"><div class="n">02 / 工作区</div><h3>给它一张桌子</h3><p><code>PROFILE.md</code>、<code>RULES.md</code>、<code>memory/</code>、<code>docs/</code>、<code>evals/</code>。本地、可读、能进 Git。</p></div>
+        <div class="step" data-step="3" role="button" tabindex="0" aria-pressed="false"><div class="n">03 / 首跑</div><h3>做一件真事</h3><p>一个产物、一份证据、一段交接。不要“我给你一个计划”的表演。</p></div>
+        <div class="step" data-step="4" role="button" tabindex="0" aria-pressed="false"><div class="n">04 / 纠正</div><h3>让它记住</h3><p>“这不对”要变成一条编号规则 + 一个评测案例，而不是一句一次性的道歉。</p></div>
+        <div class="step" data-step="5" role="button" tabindex="0" aria-pressed="false"><div class="n">05 / 努力档</div><h3>选预算</h3><p><code>low</code> / <code>medium</code> / <code>high</code>。高档等于多检查，不是多写字。</p></div>
       </div>
     </div>
   </section>
@@ -285,7 +303,7 @@
         <p>选你每周都在重复的那件事。这个 skill 会先帮你把它变得可验收，再谈漂亮。</p>
       </div>
       <div class="install-box">
-        <div class="install-head"><span>终端</span><button class="copy" id="copyBtn">复制</button></div>
+        <div class="install-head"><span>终端</span><button class="copy" id="copyBtn" type="button">复制</button><span class="sr-only" id="copyStatus" role="status" aria-live="polite"></span></div>
         <pre class="code" id="installCode"><span class="c"># 1. 安装</span>
 git clone https://github.com/zhoujinq/growing-assistant-skill.git
 cp -r growing-assistant-skill/skills/growing-assistant ~/.workbuddy/skills/growing-assistant
@@ -346,8 +364,15 @@ python scripts/lint_assistant.py --root ./assistant
   ];
   const term = document.getElementById('term');
   let i = 0;
+  function escapeHtml(value){
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
   function render(){
-    term.innerHTML = lines.slice(0, i).map(([c,t]) => `<span class="${c}">${t.replace(/</g,'&lt;')}</span>`).join('\n') + (i < lines.length ? '\n<span class="cursor"></span>' : '');
+    term.innerHTML = lines.slice(0, i).map(([c,t]) => `<span class="${escapeHtml(c)}">${escapeHtml(t)}</span>`).join('\n') + (i < lines.length ? '\n<span class="cursor"></span>' : '');
   }
   function tick(){
     if (i < lines.length){ i++; render(); setTimeout(tick, i < 4 ? 420 : 260); }
@@ -355,16 +380,85 @@ python scripts/lint_assistant.py --root ./assistant
   render(); setTimeout(tick, 500);
 
   const steps = [...document.querySelectorAll('.step')];
-  steps.forEach(s => s.addEventListener('click', () => {
-    steps.forEach(x => x.classList.remove('active'));
-    s.classList.add('active');
-  }));
+  function activateStep(step, focus){
+    steps.forEach(x => {
+      const on = x === step;
+      x.classList.toggle('active', on);
+      x.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    if (focus) step.focus();
+  }
+  steps.forEach((s, index) => {
+    s.addEventListener('click', () => activateStep(s, false));
+    s.addEventListener('keydown', (event) => {
+      const key = event.key;
+      if (key === 'Enter' || key === ' '){
+        event.preventDefault();
+        activateStep(s, true);
+        return;
+      }
+      let next = null;
+      if (key === 'ArrowRight' || key === 'ArrowDown') next = steps[(index + 1) % steps.length];
+      else if (key === 'ArrowLeft' || key === 'ArrowUp') next = steps[(index - 1 + steps.length) % steps.length];
+      else if (key === 'Home') next = steps[0];
+      else if (key === 'End') next = steps[steps.length - 1];
+      if (!next) return;
+      event.preventDefault();
+      activateStep(next, true);
+    });
+  });
 
   const copyBtn = document.getElementById('copyBtn');
+  const copyStatus = document.getElementById('copyStatus');
+  const installCode = document.getElementById('installCode');
+  let copyTimer = 0;
+  function setCopyLabel(label){
+    copyBtn.textContent = label;
+    copyStatus.textContent = label === '复制' ? '' : label;
+    clearTimeout(copyTimer);
+    if (label !== '复制') copyTimer = setTimeout(() => {
+      copyBtn.textContent = '复制';
+      copyStatus.textContent = '';
+    }, 1800);
+  }
+  function selectInstallCode(){
+    const range = document.createRange();
+    range.selectNodeContents(installCode);
+    const selection = getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+  function fallbackCopy(text){
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.left = '-9999px';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    area.remove();
+    copyBtn.focus();
+    return ok;
+  }
   copyBtn.addEventListener('click', async () => {
-    const text = document.getElementById('installCode').innerText;
-    try{ await navigator.clipboard.writeText(text); copyBtn.textContent = '已复制'; setTimeout(()=>copyBtn.textContent='复制',1600); }
-    catch(e){ copyBtn.textContent = '请手动选择'; }
+    const text = installCode.innerText;
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch (e) { ok = false; }
+    if (!ok) ok = fallbackCopy(text);
+    if (ok) {
+      setCopyLabel('已复制');
+    } else {
+      selectInstallCode();
+      setCopyLabel('复制失败，已选中文本');
+    }
+    copyBtn.focus();
   });
 </script>
 </body>
