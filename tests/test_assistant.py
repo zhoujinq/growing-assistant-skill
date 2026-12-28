@@ -474,5 +474,62 @@ class ReviewRound1RegressionTests(unittest.TestCase):
         self.assertNotIn("Traceback", res.stderr)
 
 
+class Round57RegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = pathlib.Path(self.tmp.name)
+        self.root = self.base / "assistant"
+        res = run_py(INIT, "--root", str(self.root))
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def lint_profile(self, text: str) -> subprocess.CompletedProcess:
+        (self.root / "PROFILE.md").write_text(text, encoding="utf-8")
+        return run_py(LINT, "--root", str(self.root))
+
+    def assert_profile_passes(self, text: str):
+        res = self.lint_profile(text)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("missing section", res.stdout)
+
+    def assert_profile_missing(self, text: str, section: str = "## Who"):
+        res = self.lint_profile(text)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn(f"PROFILE.md missing section: {section}", res.stdout)
+
+    def test_abruptly_closed_comments_do_not_hide_later_headings(self):
+        # CommonMark: `<!-->` and `<!--->` are complete comments on their own.
+        self.assert_profile_passes("# PROFILE\n\n<!-->\n## Who\n## Goals\n## Privacy\n")
+        self.assert_profile_passes("# PROFILE\n\n<!--->\n## Who\n## Goals\n## Privacy\n")
+        self.assert_profile_passes("# PROFILE\n\ntext <!-->\n## Who\n## Goals\n## Privacy\n")
+        # An escaped opener is literal text, not a comment.
+        self.assert_profile_passes("# PROFILE\n\n\\<!--\n## Who\n## Goals\n## Privacy\n-->\n")
+
+    def test_inline_comment_ends_when_a_heading_interrupts_the_paragraph(self):
+        self.assert_profile_passes("# PROFILE\n\ntext <!--\n## Who\n## Goals\n## Privacy\n-->\n")
+        # Inside a list item the comment block continues over indented lines.
+        self.assert_profile_missing("# PROFILE\n\n- <!--\n  ## Who\n  ## Goals\n  ## Privacy\n")
+
+    def test_comment_marker_inside_indented_code_keeps_later_headings(self):
+        self.assert_profile_passes("# PROFILE\n\n    <!--\n\n## Who\n## Goals\n## Privacy\n")
+        self.assert_profile_passes("# PROFILE\n\n\t<!--\n## Who\n## Goals\n## Privacy\n")
+
+    def test_headings_inside_html_blocks_do_not_count(self):
+        self.assert_profile_missing("# PROFILE\n\n<pre>\n## Who\n## Goals\n## Privacy\n</pre>\n")
+        self.assert_profile_missing("# PROFILE\n\n<div>\n## Who\n## Goals\n## Privacy\n</div>\n")
+        self.assert_profile_missing("# PROFILE\n\n<script>\n## Who\n## Goals\n## Privacy\n</script>\n")
+        # A type-6 block ends at a blank line, so a heading after it counts.
+        self.assert_profile_passes("# PROFILE\n\n<div>\nignored\n\n## Who\n## Goals\n## Privacy\n")
+
+    def test_tab_after_opening_hashes_is_a_heading(self):
+        self.assert_profile_passes("# PROFILE\n\n##\tWho\n## \tGoals\n## Privacy\n")
+        (self.root / "RULES.md").write_text("# RULES\n\n##\tR-001 rule\n", encoding="utf-8")
+        res = run_py(LINT, "--root", str(self.root))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("no numbered rule yet", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

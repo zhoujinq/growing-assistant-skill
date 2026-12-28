@@ -110,8 +110,223 @@ def _escaped(text: str, pos: int) -> bool:
     return backslashes % 2 == 1
 
 
+_BLOCK_TAGS = (
+    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
+    "dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|"
+    "frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|"
+    "menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|"
+    "tbody|td|tfoot|th|thead|title|tr|track|ul"
+)
+_HTML_TYPE1_RE = re.compile(r"^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I)
+_HTML_TYPE1_END_RE = re.compile(r"</(?:pre|script|style|textarea)>", re.I)
+_HTML_TYPE4_RE = re.compile(r"^ {0,3}<![A-Za-z]")
+_HTML_TYPE6_RE = re.compile(rf"^ {{0,3}}</?(?:{_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.I)
+_ATTR_RE = re.compile(
+    r"""[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"""
+    r"""(?:[ \t]*=[ \t]*(?:[^ \t\r\n"'=<>`]+|'[^']*'|"[^"]*"))?"""
+)
+_OPEN_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)")
+_CLOSE_TAG_RE = re.compile(r"</[A-Za-z][A-Za-z0-9-]*[ \t]*>")
+_ATX_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+_THEMATIC_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})[ \t]*$")
+_SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+_QUOTE_RE = re.compile(r"^ {0,3}>")
+_LIST_RE = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)")
+_RAW_HTML_TYPES = {"pre", "script", "style", "textarea"}
+
+
+def _indent_width(line: str) -> int:
+    width = 0
+    for ch in line:
+        if ch == " ":
+            width += 1
+        elif ch == "\t":
+            width += 4 - (width % 4)
+        else:
+            break
+    return width
+
+
+def _complete_tag_end(line: str) -> int | None:
+    """If line starts with a complete open or closing tag, return index after it."""
+    m = _CLOSE_TAG_RE.match(line)
+    if m:
+        return m.end()
+    m = _OPEN_TAG_RE.match(line)
+    if not m:
+        return None
+    if m.group(1).lower() in _RAW_HTML_TYPES:
+        return None
+    pos = m.end()
+    while True:
+        a = _ATTR_RE.match(line, pos)
+        if not a:
+            break
+        pos = a.end()
+    rest = re.compile(r"[ \t]*/?>").match(line, pos)
+    if not rest:
+        return None
+    return rest.end()
+
+
+def _html_block_start(line: str, paragraph_open: bool) -> str | None:
+    """Return the HTML block kind that `line` starts, if any."""
+    if _indent_width(line) > 3:
+        return None
+    stripped = line.lstrip(" ")
+    if _HTML_TYPE1_RE.match(line):
+        return "until-close-tag"
+    if stripped.startswith("<!--"):
+        return "comment"
+    if stripped.startswith("<?"):
+        return "pi"
+    if _HTML_TYPE4_RE.match(line):
+        return "decl"
+    if stripped.startswith("<![CDATA["):
+        return "cdata"
+    if _HTML_TYPE6_RE.match(line):
+        return "until-blank"
+    if not paragraph_open:
+        end = _complete_tag_end(stripped)
+        if end is not None and stripped[end:].strip(" \t") == "":
+            return "until-blank"
+    return None
+
+
+def _html_block_ends(kind: str, line: str) -> bool:
+    if kind == "until-close-tag":
+        return bool(_HTML_TYPE1_END_RE.search(line))
+    if kind == "comment":
+        return "-->" in line
+    if kind == "pi":
+        return "?>" in line
+    if kind == "decl":
+        return ">" in line
+    if kind == "cdata":
+        return "]]>" in line
+    return False
+
+
+def _interrupts_paragraph(line: str) -> bool:
+    """Whether a line would end an open paragraph (block start or blank line)."""
+    if _blank_line(line):
+        return True
+    if _indent_width(line) >= 4:
+        return False
+    if _fence_open(line) or _ATX_RE.match(line) or _THEMATIC_RE.match(line):
+        return True
+    if _SETEXT_RE.match(line) or _QUOTE_RE.match(line) or _LIST_RE.match(line):
+        return True
+    return _html_block_start(line, True) is not None
+
+
+def _is_paragraph_text(line: str) -> bool:
+    if _blank_line(line):
+        return False
+    if _indent_width(line) < 4 and (
+        _ATX_RE.match(line) or _THEMATIC_RE.match(line) or _fence_open(line)
+    ):
+        return False
+    return True
+
+
+
+_LIST_MARKER_RE = re.compile(r"^( {0,3})([-+*]|\d{1,9}[.)])( {1,4}|\t|$)")
+_QUOTE_MARKER_RE = re.compile(r"^ {0,3}>")
+
+
+def _columns(fragment: str, start: int = 0) -> int:
+    width = start
+    for ch in fragment:
+        width += 4 - (width % 4) if ch == "\t" else 1
+    return width
+
+
+def _list_marker(line: str) -> tuple[int, int] | None:
+    """If line starts a list item, return (index where item content starts, content column)."""
+    m = _LIST_MARKER_RE.match(line)
+    if not m:
+        return None
+    marker_col = _columns(line[: m.end(2)])
+    after = m.end(2)
+    pad_end = m.end()
+    pad_cols = _columns(line[:pad_end]) - marker_col
+    if (pad_end < len(line) and line[pad_end] in " \t" and pad_cols >= 4) or line[pad_end:].strip(" \t") == "":
+        # Empty item or marker followed by 5+ spaces: content starts one column after the marker.
+        return after, marker_col + 1
+    return pad_end, marker_col + pad_cols
+
+
+def _quote_prefix_len(line: str) -> int:
+    pos = 0
+    while True:
+        m = re.compile(r" {0,3}> ?").match(line, pos)
+        if not m or m.end() == pos:
+            return pos
+        pos = m.end()
+
+
+
+def _is_lazy_continuation(line: str) -> bool:
+    if _blank_line(line):
+        return False
+    if _indent_width(line) >= 4:
+        return True
+    return not (
+        _fence_open(line)
+        or _ATX_RE.match(line)
+        or _THEMATIC_RE.match(line)
+        or _QUOTE_MARKER_RE.match(line)
+        or _LIST_MARKER_RE.match(line)
+        or _html_block_start(line, True) is not None
+    )
+
+
+def _container_comment_start(line: str, list_col: int) -> tuple[int, int] | None:
+    """Detect an HTML comment block that starts inside a list item or block quote.
+
+    Returns (quote prefix length, list content column) where unused parts are 0.
+    """
+    q = _quote_prefix_len(line)
+    rest = line[q:]
+    if q:
+        inner_list = _list_marker(rest)
+        if inner_list is not None:
+            content = rest[inner_list[0] :]
+            if content.lstrip(" ").startswith("<!--") and _indent_width(content) <= 3:
+                return q, inner_list[1]
+        if rest.lstrip(" ").startswith("<!--") and _indent_width(rest) <= 3:
+            return q, 0
+        return None
+    marker = _list_marker(line)
+    if marker is not None and _indent_width(line) < 4:
+        content = line[marker[0] :]
+        if content.lstrip(" ").startswith("<!--") and _indent_width(content) <= 3:
+            return 0, marker[1]
+        return None
+    if list_col and not _blank_line(line):
+        indent = _indent_width(line)
+        if indent >= list_col and indent - list_col <= 3 and line.lstrip(" 	").startswith("<!--"):
+            return 0, list_col
+    return None
+
+
+def _container_continues(line: str, quote_len: int, item_col: int) -> bool:
+    if quote_len:
+        if _quote_prefix_len(line) == 0:
+            return False
+        rest = line[_quote_prefix_len(line) :]
+    else:
+        rest = line
+    if item_col:
+        if _blank_line(rest):
+            return True
+        return _indent_width(rest) >= item_col
+    return True
+
+
 def visible_markdown(text: str) -> str:
-    """Drop a leading BOM, HTML comments, and fenced code blocks.
+    """Drop a leading BOM, HTML comments and blocks, fenced and indented code.
 
     Fences, inline code spans, and HTML comments are recognised in one
     left-to-right pass, so `<!--` inside a fence or code span is literal.
@@ -128,23 +343,93 @@ def visible_markdown(text: str) -> str:
     n = len(text)
     at_line_start = True
     fence: tuple[str, int] | None = None
+    indented_code = False
+    paragraph_open = False
+    list_col = 0
 
     while i < n:
         if at_line_start:
             end = _line_end(text, i)
             line = text[i:end]
+            newline = "\n" if end < n else ""
+            if fence is None:
+                marker = _list_marker(line[_quote_prefix_len(line):])
+                if marker is not None and _indent_width(line) < 4:
+                    list_col = marker[1] + _columns(line[: _quote_prefix_len(line)])
+                elif list_col and not _blank_line(line) and _indent_width(line) < list_col and not _QUOTE_MARKER_RE.match(line):
+                    # Lazy paragraph continuation stays in the item; a new block ends it.
+                    if not _is_lazy_continuation(line):
+                        list_col = 0
             if fence is not None:
                 if _fence_close(line, fence[0], fence[1]):
                     fence = None
-                out.append("\n" if end < n else "")
+                out.append(newline)
                 i = end + 1
                 continue
+            if indented_code:
+                if _blank_line(line) or _indent_width(line) >= 4:
+                    out.append(newline)
+                    i = end + 1
+                    continue
+                indented_code = False
             opened = _fence_open(line)
             if opened is not None:
                 fence = opened
-                out.append("\n" if end < n else "")
+                paragraph_open = False
+                out.append(newline)
                 i = end + 1
                 continue
+            if not paragraph_open and not _blank_line(line) and _indent_width(line) >= 4:
+                indented_code = True
+                out.append(newline)
+                i = end + 1
+                continue
+            container = _container_comment_start(line, list_col)
+            if container is not None:
+                paragraph_open = False
+                kind_quote, kind_list = container
+                while True:
+                    out.append(PLACEHOLDER)
+                    out.append(newline)
+                    closed = "-->" in line
+                    i = end + 1
+                    if closed or i >= n:
+                        break
+                    next_end = _line_end(text, i)
+                    next_line = text[i:next_end]
+                    if not _container_continues(next_line, kind_quote, kind_list):
+                        break
+                    end = next_end
+                    line = next_line
+                    newline = "\n" if end < n else ""
+                at_line_start = True
+                continue
+            kind = _html_block_start(line, paragraph_open)
+            if kind is not None:
+                paragraph_open = False
+                # Consume the block through its end condition.
+                while True:
+                    out.append(PLACEHOLDER)
+                    out.append(newline)
+                    ended = kind != "until-blank" and _html_block_ends(kind, line)
+                    i = end + 1
+                    if ended or i >= n:
+                        break
+                    next_end = _line_end(text, i)
+                    next_line = text[i:next_end]
+                    if kind == "until-blank" and _blank_line(next_line):
+                        break
+                    end = next_end
+                    line = next_line
+                    newline = "\n" if end < n else ""
+                at_line_start = True
+                continue
+            # A setext underline is only an underline when a paragraph is open;
+            # otherwise a line like `===` is ordinary paragraph text.
+            if _SETEXT_RE.match(line) and _indent_width(line) < 4 and paragraph_open:
+                paragraph_open = False
+            else:
+                paragraph_open = _is_paragraph_text(line)
 
         ch = text[i]
 
@@ -163,18 +448,40 @@ def visible_markdown(text: str) -> str:
             i = j
             continue
 
-        if text.startswith("<!--", i):
-            close = text.find("-->", i + 4)
-            stop = n if close == -1 else close + 3
-            if close != -1 and "\n" in text[i:close]:
+        if text.startswith("<!--", i) and not _escaped(text, i):
+            # Inline comment inside a paragraph. It ends at `-->`, at `<!-->`
+            # or `<!--->`, or where the paragraph is interrupted by a new block.
+            if text.startswith("<!-->", i):
+                stop = i + 5
+            elif text.startswith("<!--->", i):
+                stop = i + 6
+            else:
+                close = text.find("-->", i + 4)
+                stop = n if close == -1 else close + 3
+            # A block start on a later line ends the paragraph, and with it
+            # the unclosed inline comment.
+            scan = text.find("\n", i, stop)
+            while scan != -1:
+                line_start = scan + 1
+                next_line = text[line_start:_line_end(text, line_start)]
+                if _interrupts_paragraph(next_line):
+                    stop = scan
+                    break
+                scan = text.find("\n", line_start, stop)
+            closed = stop < n and text[stop - 1] == ">" and text.startswith("-->", max(i, stop - 3)) or (
+                stop <= n and (text.startswith("<!-->", i) and stop == i + 5 or text.startswith("<!--->", i) and stop == i + 6)
+            )
+            if closed and "\n" in text[i:stop]:
                 # The closing --> sits before that text on its line, so the text
                 # was never at the start of the line and is not a heading.
                 stop = _line_end(text, stop)
             out.append(PLACEHOLDER)
             out.append("\n" * text.count("\n", i, stop))
-            # A comment ending right before a newline leaves the next line at its start.
-            at_line_start = stop < n and text[stop - 1] == "\n"
+            at_line_start = stop < n and stop > 0 and text[stop - 1] == "\n"
             i = stop
+            if i < n and text[i] == "\n":
+                # leave newline to be processed normally
+                at_line_start = False
             continue
 
         out.append(ch)
@@ -185,8 +492,10 @@ def visible_markdown(text: str) -> str:
 
 
 def has_heading(text: str, heading: str) -> bool:
-    # CommonMark ATX headings may be indented by up to three spaces.
-    return bool(re.search(rf"(?m)^ {{0,3}}{re.escape(heading)}(?:\s|$)", text))
+    # CommonMark ATX headings may be indented by up to three spaces, and the
+    # opening # sequence may be followed by spaces or tabs.
+    hashes, title = heading.split(" ", 1)
+    return bool(re.search(rf"(?m)^ {{0,3}}{re.escape(hashes)}[ \t]+{re.escape(title)}(?:\s|$)", text))
 
 
 def read_markdown(path: Path) -> tuple[str | None, str | None]:
@@ -326,7 +635,7 @@ def _lint(argv: list[str] | None = None) -> int:
 
     rules = texts["RULES.md"]
     if (root / "RULES.md").is_file() and not any("RULES.md" in e and ("not valid" in e or e.startswith("cannot read")) for e in errors):
-        if not re.search(r"(?m)^ {0,3}## R-", rules):
+        if not re.search(r"(?m)^ {0,3}##[ \t]+R-", rules):
             warnings.append("RULES.md has no numbered rule yet (G0 can pass, G3 cannot)")
 
     workflow = texts["WORKFLOW.md"]
