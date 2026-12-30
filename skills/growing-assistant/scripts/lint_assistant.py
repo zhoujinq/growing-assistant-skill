@@ -35,6 +35,16 @@ def configure_stdio() -> None:
 
 
 PLACEHOLDER = "\x00"
+
+
+class _VisibleMarkdown(str):
+    """Visible text with separate metadata for setext scanning.
+
+    The text itself is unchanged, so ATX heading detection sees exactly the
+    same content. Metadata distinguishes removed lines that otherwise look alike.
+    """
+    annotations: dict[int, tuple[str, int]]
+    removed_sources: dict[int, str]
 _FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 
 
@@ -339,6 +349,8 @@ def visible_markdown(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
 
     out: list[str] = []
+    marks: list[tuple[int, str, int]] = []
+    sources: list[tuple[int, str]] = []
     i = 0
     n = len(text)
     at_line_start = True
@@ -363,6 +375,7 @@ def visible_markdown(text: str) -> str:
             if fence is not None:
                 if _fence_close(line, fence[0], fence[1]):
                     fence = None
+                marks.append((len(out), "fence", _indent_width(line)))
                 out.append(newline)
                 i = end + 1
                 continue
@@ -370,6 +383,7 @@ def visible_markdown(text: str) -> str:
                 if _blank_line(line) or _indent_width(line) >= 4:
                     # Keep a placeholder so a removed indented-code line is not
                     # mistaken for a blank line that ends a list or quote.
+                    marks.append((len(out), "codeblank" if _blank_line(line) else "code", _indent_width(line)))
                     out.append(PLACEHOLDER)
                     out.append(newline)
                     i = end + 1
@@ -379,11 +393,13 @@ def visible_markdown(text: str) -> str:
             if opened is not None:
                 fence = opened
                 paragraph_open = False
+                marks.append((len(out), "fenceopen", _indent_width(line)))
                 out.append(newline)
                 i = end + 1
                 continue
             if not paragraph_open and not _blank_line(line) and _indent_width(line) >= 4:
                 indented_code = True
+                marks.append((len(out), "code", _indent_width(line)))
                 out.append(PLACEHOLDER)
                 out.append(newline)
                 i = end + 1
@@ -393,6 +409,8 @@ def visible_markdown(text: str) -> str:
                 paragraph_open = False
                 kind_quote, kind_list = container
                 while True:
+                    marks.append((len(out), "html", _indent_width(line)))
+                    sources.append((len(marks) - 1, line))
                     out.append(PLACEHOLDER)
                     out.append(newline)
                     closed = "-->" in line
@@ -413,6 +431,8 @@ def visible_markdown(text: str) -> str:
                 paragraph_open = False
                 # Consume the block through its end condition.
                 while True:
+                    marks.append((len(out), "html", _indent_width(line)))
+                    sources.append((len(marks) - 1, line))
                     out.append(PLACEHOLDER)
                     out.append(newline)
                     ended = kind != "until-blank" and _html_block_ends(kind, line)
@@ -480,7 +500,11 @@ def visible_markdown(text: str) -> str:
                 # was never at the start of the line and is not a heading.
                 stop = _line_end(text, stop)
             out.append(PLACEHOLDER)
-            out.append("\n" * text.count("\n", i, stop))
+            newlines = text.count("\n", i, stop)
+            if newlines:
+                for _ in range(newlines):
+                    out.append("\n")
+                    marks.append((len(out), "inline", 0))
             at_line_start = stop < n and stop > 0 and text[stop - 1] == "\n"
             i = stop
             if i < n and text[i] == "\n":
@@ -492,7 +516,28 @@ def visible_markdown(text: str) -> str:
         at_line_start = ch == "\n"
         i += 1
 
-    return "".join(out)
+    result = "".join(out)
+    visible = _VisibleMarkdown(result)
+    visible.annotations = {}
+    visible.removed_sources = {}
+    source_by_mark = dict(sources)
+    if marks:
+        line_no = 0
+        mark_index = 0
+        for index, chunk in enumerate(out):
+            while mark_index < len(marks) and marks[mark_index][0] == index:
+                _, kind, width = marks[mark_index]
+                visible.annotations[line_no] = (kind, width)
+                if mark_index in source_by_mark:
+                    visible.removed_sources[line_no] = source_by_mark[mark_index]
+                mark_index += 1
+            if "\n" in chunk:
+                line_no += chunk.count("\n")
+        while mark_index < len(marks):
+            _, kind, width = marks[mark_index]
+            visible.annotations[line_no] = (kind, width)
+            mark_index += 1
+    return visible
 
 
 def _dash_setext_underline(line: str) -> bool:
@@ -514,6 +559,40 @@ def _starts_quote_or_list(line: str) -> bool:
     return bool(_QUOTE_RE.match(line) or _LIST_RE.match(line))
 
 
+def _thematic(line: str) -> bool:
+    return _indent_width(line) < 4 and bool(_THEMATIC_RE.match(line))
+
+
+def _empty_container(line: str) -> bool:
+    """Whether a line consists only of list or quote markers."""
+    rest = line
+    while True:
+        rest = rest.lstrip(" \t")
+        if not rest:
+            return True
+        if rest.startswith(">"):
+            rest = rest[1:]
+            continue
+        m = re.match(r"(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)", rest)
+        if not m:
+            return False
+        rest = rest[m.end():]
+
+
+def _list_interrupts(line: str) -> bool:
+    """CommonMark: only a non-empty list item can interrupt a paragraph,
+    and an ordered list must start at 1."""
+    m = re.match(r"^ {0,3}([-+*]|\d{1,9}[.)])(?:[ \t]+|$)(.*)$", line)
+    if not m:
+        return False
+    marker, rest = m.groups()
+    if not rest.strip(" \t"):
+        return False
+    if marker[0].isdigit() and int(marker[:-1]) != 1:
+        return False
+    return True
+
+
 def setext_h2_titles(text: str) -> list[str]:
     """Return level-2 setext heading texts that are top-level paragraphs.
 
@@ -527,6 +606,13 @@ def setext_h2_titles(text: str) -> list[str]:
     para: list[str] = []
     block: str | None = None
     after_blank = False
+    list_col = 0
+    container_open = False
+    empty_item = False
+    container_code = False
+    fence_in_container = False
+    annotations = getattr(text, "annotations", {})
+    removed_sources = getattr(text, "removed_sources", {})
 
     def end_paragraph() -> None:
         nonlocal para, block
@@ -534,10 +620,72 @@ def setext_h2_titles(text: str) -> list[str]:
         if block == "para":
             block = None
 
-    for line in text.split("\n"):
+    def start_container(line: str) -> None:
+        nonlocal block, para, list_col, container_open, empty_item, container_code
+        para = []
+        if _QUOTE_RE.match(line):
+            block = "quote"
+            list_col = 0
+            empty_item = False
+        else:
+            block = "list"
+            marker = _list_marker(line)
+            list_col = marker[1] if marker else 2
+            empty_item = bool(
+                re.fullmatch(r" {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]*", line)
+            )
+        container_open = not _empty_container(line)
+        container_code = False
+        if list_col and container_open:
+            m = re.match(r"^ {0,3}(?:[-+*]|\d{1,9}[.)])([ \t]+)(.*)$", line)
+            if m and m.group(2).strip(" \t"):
+                spaces = _columns(line[:m.start(2)]) - _columns(line[:m.start(1)])
+                if spaces >= 5:
+                    # Indented code cannot continue lazily outside the item.
+                    container_open = False
+                    container_code = True
+                elif _ATX_RE.match(m.group(2)) or _THEMATIC_RE.match(m.group(2)):
+                    container_open = False
+
+    for line_no, line in enumerate(text.split("\n")):
+        kind, width = annotations.get(line_no, ("", 0))
+
+        if kind == "inline":
+            # Removing a multiline inline comment does not end its paragraph.
+            continue
+
+        if kind == "fenceopen":
+            fence_in_container = False
+
+        if kind in ("fenceopen", "fence") and block in ("list", "quote"):
+            if kind == "fence" and fence_in_container:
+                after_blank = False
+                continue
+            if kind == "fenceopen" and list_col and width >= list_col:
+                fence_in_container = True
+                after_blank = False
+                empty_item = False
+                container_open = False
+                container_code = False
+                continue
+            # A fence outside the container ends the container.
+            fence_in_container = False
+            block = None
+            list_col = 0
+            container_open = False
+            empty_item = False
+            container_code = False
+
         if _blank_line(line):
             end_paragraph()
             after_blank = True
+            if block in ("list", "quote"):
+                container_open = False
+                container_code = False
+                if empty_item:
+                    block = None
+                    list_col = 0
+                    empty_item = False
             continue
 
         if block == "para" and para and _dash_setext_underline(line):
@@ -552,8 +700,128 @@ def setext_h2_titles(text: str) -> list[str]:
             after_blank = False
             continue
 
+        if block in ("list", "quote"):
+            indent = width if kind == "code" else _indent_width(line)
+            exit_container = False
+
+            if kind == "codeblank":
+                after_blank = True
+                container_open = False
+                continue
+
+            if kind == "code":
+                if list_col:
+                    if indent < list_col:
+                        if not container_open:
+                            exit_container = True
+                        else:
+                            after_blank = False
+                            continue
+                    else:
+                        after_blank = False
+                        empty_item = False
+                        if indent >= list_col + 4 and (container_code or not container_open):
+                            container_code = True
+                            container_open = False
+                        else:
+                            container_code = False
+                            container_open = True
+                        continue
+                elif not container_open:
+                    exit_container = True
+                else:
+                    after_blank = False
+                    continue
+
+            elif _removed_block_line(line):
+                source = removed_sources.get(line_no)
+                if source is None:
+                    # Unannotated input: retain the container conservatively.
+                    after_blank = False
+                    continue
+                inside = bool(list_col and _indent_width(source) >= list_col)
+                if not list_col and _QUOTE_RE.match(source):
+                    inside = True
+                if inside:
+                    after_blank = False
+                    empty_item = False
+                    container_code = False
+                    container_open = False
+                    continue
+                # An HTML block outside the container ends it. It may itself
+                # begin a new list item or quote.
+                block = None
+                list_col = 0
+                container_open = False
+                empty_item = False
+                container_code = False
+
+            else:
+                container_code = False
+                outside = (indent < list_col) if list_col else True
+                if (indent < 4 and _ATX_RE.match(line)) or _thematic(line):
+                    if outside:
+                        exit_container = True
+                    else:
+                        after_blank = False
+                        empty_item = False
+                        container_open = False
+                        continue
+                elif not container_open or after_blank:
+                    if indent < 4 and outside:
+                        exit_container = True
+                    elif indent >= 4 and not list_col:
+                        after_blank = False
+                        continue
+                    elif list_col and indent >= list_col:
+                        after_blank = False
+                        empty_item = False
+                        container_open = not _empty_container(line)
+                        # Nested content indented by 4 or more absolute columns
+                        # may still be an ATX heading within the list.
+                        stripped = line.lstrip(" \t")
+                        if indent - list_col <= 3 and _ATX_RE.match(stripped):
+                            container_open = False
+                        continue
+                    else:
+                        after_blank = False
+                        continue
+                else:
+                    # Lazy continuation, unless this line starts another container.
+                    if not list_col and _QUOTE_RE.match(line):
+                        after_blank = False
+                        container_open = not _empty_container(line)
+                        continue
+                    if outside and _starts_quote_or_list(line):
+                        start_container(line)
+                        after_blank = False
+                        continue
+                    if list_col and not outside and _LIST_RE.match(line):
+                        after_blank = False
+                        container_open = True
+                        continue
+                    after_blank = False
+                    continue
+
+            if exit_container:
+                block = None
+                list_col = 0
+                container_open = False
+                empty_item = False
+                container_code = False
+
         if _removed_block_line(line):
-            if block in ("list", "quote"):
+            source = removed_sources.get(line_no)
+            if source is not None and _starts_quote_or_list(source) and not _thematic(source):
+                # The container marker was removed together with its comment.
+                start_container(source)
+                container_open = False
+                after_blank = False
+                continue
+            # Indented lines cannot interrupt an existing paragraph. The
+            # preprocessor may still have removed such a continuation.
+            if kind == "code" and block == "para" and para:
+                para.append(PLACEHOLDER)
                 after_blank = False
                 continue
             end_paragraph()
@@ -561,21 +829,24 @@ def setext_h2_titles(text: str) -> list[str]:
             after_blank = False
             continue
 
-        if block in ("list", "quote"):
-            if after_blank and _indent_width(line) < 4 and not _starts_quote_or_list(line):
-                block = None
-            else:
-                after_blank = False
-                continue
-
         after_blank = False
-        if _starts_quote_or_list(line):
-            block = "quote" if _QUOTE_RE.match(line) else "list"
+        if _thematic(line):
+            block = None
             para = []
             continue
-        if _indent_width(line) < 4 and (
-            _ATX_RE.match(line) or _THEMATIC_RE.match(line) or _fence_open(line)
+        if (
+            block == "para"
+            and para
+            and _indent_width(line) < 4
+            and _LIST_RE.match(line)
+            and not _list_interrupts(line)
         ):
+            para.append(line)
+            continue
+        if _starts_quote_or_list(line):
+            start_container(line)
+            continue
+        if _indent_width(line) < 4 and (_ATX_RE.match(line) or _fence_open(line)):
             block = None
             para = []
             continue

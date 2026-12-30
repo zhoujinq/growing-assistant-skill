@@ -611,6 +611,106 @@ class Round117SetextHeadingTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertNotIn("no numbered rule yet", res.stdout)
 
+    def write_profile(self, body: str) -> None:
+        (self.root / "PROFILE.md").write_text(
+            "# PROFILE\n\n" + body + "\n\n## Goals\n\n## Privacy\n",
+            encoding="utf-8",
+        )
+
+    def assert_profile_sections(self, cases: list[str], present: bool) -> None:
+        for body in cases:
+            with self.subTest(body=body):
+                self.write_profile(body)
+                res = self.lint()
+                self.assertEqual(res.returncode, 0 if present else 1, res.stdout + res.stderr)
+                if present:
+                    self.assertNotIn("PROFILE.md missing section: ## Who", res.stdout)
+                else:
+                    self.assertIn("PROFILE.md missing section: ## Who", res.stdout)
+
+    def test_multiline_inline_comment_does_not_split_setext_heading(self):
+        self.assert_profile_sections(
+            [
+                "text <!--\n-->\nWho\n---",
+                "text <!-- comment\nstill -->\nWho\n---",
+                "text <!-- comment\nstill\ncontinued --> tail\nWho\n---",
+                "- item <!-- comment\nstill -->\nWho\n---",
+            ],
+            present=False,
+        )
+        self.assert_profile_sections(
+            [
+                "Who <!-- comment\nstill -->\n---",
+                "text <!-- comment\nstill -->\n\nWho\n---",
+                "<!-- comment\nstill -->\nWho\n---",
+            ],
+            present=True,
+        )
+
+    def test_setext_heading_inside_list_item_does_not_count(self):
+        self.assert_profile_sections(
+            [
+                "- item\n\n  Who\n  ---",
+                "- item\n\n   Who\n   ---",
+                "* item\n\n  Who\n  ---",
+                "+ item\n\n   Who\n   ---",
+                "1. item\n\n   Who\n   ---",
+                "1) item\n\n   Who\n   ---",
+                "- item\n  - nested\n\n  Who\n  ---",
+                "- item\n  > quote\n\n  Who\n  ---",
+                "-\n  Who\n  ---",
+                "- item\n\n      code\n  Who\n  ---",
+            ],
+            present=False,
+        )
+        workflow = (self.root / "WORKFLOW.md").read_text(encoding="utf-8")
+        for body in [
+            "- item\n\n  Inputs\n  ---",
+            "1. item\n\n   Inputs\n   ---",
+        ]:
+            with self.subTest(workflow=body):
+                (self.root / "WORKFLOW.md").write_text(
+                    "# WORKFLOW\n\n" + body + "\n\n## Steps\n\n## Output\n\n## Acceptance\n\n## Stop\n",
+                    encoding="utf-8",
+                )
+                res = self.lint()
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("WORKFLOW.md missing section: ## Inputs", res.stdout)
+        (self.root / "WORKFLOW.md").write_text(workflow, encoding="utf-8")
+
+        self.assert_profile_sections(
+            [
+                "- item\n\nWho\n---",
+                "- item\n\n Who\n ---",
+                "1. item\n\n  Who\n  ---",
+                "-\n\n  Who\n  ---",
+            ],
+            present=True,
+        )
+
+    def test_existing_indented_atx_heading_in_list_is_unchanged(self):
+        self.assert_profile_sections(["- item\n\n  ## Who"], present=True)
+
+    def test_setext_heading_after_empty_container_or_closed_block(self):
+        cases = [f"{marker}\nWho\n---" for marker in ["-", "*", "+", "1.", ">", "> >", "* * *", "- - -", "_ _ _"]]
+        cases += [
+            "- item\n\n      code\nWho\n---",
+            "1. item\n\n       code\nWho\n---",
+            "- item\n\n      code\n      code\n\nWho\n---",
+            "Who\n1.\ntext\n---",
+            "Who\n*\ntext\n---",
+            "Who\n2. item\ntext\n---",
+        ]
+        self.assert_profile_sections(cases, present=True)
+        self.assert_profile_sections(
+            [
+                "- item\n\n    code\nWho\n---",
+                "- item\n\n      code\n    text\nWho\n---",
+                "text\n1.\nWho\n---",
+            ],
+            present=False,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
