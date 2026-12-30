@@ -531,5 +531,86 @@ class Round57RegressionTests(unittest.TestCase):
         self.assertNotIn("no numbered rule yet", res.stdout)
 
 
+
+class Round117SetextHeadingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name) / "assistant"
+        res = run_py(INIT, "--root", str(self.root))
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def lint(self):
+        return run_py(LINT, "--root", str(self.root))
+
+    def test_setext_level_two_sections_count_as_required_headings(self):
+        (self.root / "PROFILE.md").write_text(
+            "# PROFILE\n\nWho\n---\n\nGoals (3)\n---\n\nPrivacy\n---------\n",
+            encoding="utf-8",
+        )
+        (self.root / "WORKFLOW.md").write_text(
+            "# WORKFLOW\n\nInputs\n---\n\nSteps\n---\n\nOutput\n---\n\nAcceptance\n---\n\nStop\n---\n",
+            encoding="utf-8",
+        )
+        res = self.lint()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("missing section", res.stdout)
+
+    def test_indented_setext_underline_still_counts(self):
+        (self.root / "PROFILE.md").write_text(
+            "# PROFILE\n\n  Who\n  ---\n\n## Goals\n\n## Privacy\n",
+            encoding="utf-8",
+        )
+        res = self.lint()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("missing section", res.stdout)
+
+    def test_setext_level_one_does_not_satisfy_level_two_section(self):
+        (self.root / "PROFILE.md").write_text(
+            "# PROFILE\n\nWho\n===\n\n## Goals\n\n## Privacy\n",
+            encoding="utf-8",
+        )
+        res = self.lint()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("PROFILE.md missing section: ## Who", res.stdout)
+
+    def test_setext_inside_fence_or_comment_does_not_count(self):
+        (self.root / "PROFILE.md").write_text(
+            "# PROFILE\n\n```\nWho\n---\n```\n\n## Goals\n\n## Privacy\n",
+            encoding="utf-8",
+        )
+        res = self.lint()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("PROFILE.md missing section: ## Who", res.stdout)
+
+        (self.root / "PROFILE.md").write_text(
+            "# PROFILE\n\n<!--\nWho\n---\n-->\n\n## Goals\n\n## Privacy\n",
+            encoding="utf-8",
+        )
+        res = self.lint()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("PROFILE.md missing section: ## Who", res.stdout)
+
+    def test_lazy_list_continuation_is_not_a_top_level_setext_section(self):
+        (self.root / "PROFILE.md").write_text(
+            "# PROFILE\n\n- item\nWho\n---\n\n## Goals\n\n## Privacy\n",
+            encoding="utf-8",
+        )
+        res = self.lint()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("PROFILE.md missing section: ## Who", res.stdout)
+
+    def test_setext_numbered_rule_clears_rules_warning(self):
+        (self.root / "RULES.md").write_text(
+            "# RULES\n\nR-001 先结论，后依据\n---\n",
+            encoding="utf-8",
+        )
+        res = self.lint()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("no numbered rule yet", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

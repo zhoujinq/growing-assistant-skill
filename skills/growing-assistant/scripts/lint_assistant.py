@@ -368,6 +368,9 @@ def visible_markdown(text: str) -> str:
                 continue
             if indented_code:
                 if _blank_line(line) or _indent_width(line) >= 4:
+                    # Keep a placeholder so a removed indented-code line is not
+                    # mistaken for a blank line that ends a list or quote.
+                    out.append(PLACEHOLDER)
                     out.append(newline)
                     i = end + 1
                     continue
@@ -381,6 +384,7 @@ def visible_markdown(text: str) -> str:
                 continue
             if not paragraph_open and not _blank_line(line) and _indent_width(line) >= 4:
                 indented_code = True
+                out.append(PLACEHOLDER)
                 out.append(newline)
                 i = end + 1
                 continue
@@ -491,11 +495,108 @@ def visible_markdown(text: str) -> str:
     return "".join(out)
 
 
+def _dash_setext_underline(line: str) -> bool:
+    return _indent_width(line) < 4 and bool(re.match(r"^ {0,3}-+[ \t]*$", line))
+
+
+def _equals_setext_underline(line: str) -> bool:
+    return _indent_width(line) < 4 and bool(re.match(r"^ {0,3}=+[ \t]*$", line))
+
+
+def _removed_block_line(line: str) -> bool:
+    stripped = line.strip(" \t")
+    return stripped != "" and stripped.strip(PLACEHOLDER) == ""
+
+
+def _starts_quote_or_list(line: str) -> bool:
+    if _indent_width(line) >= 4:
+        return False
+    return bool(_QUOTE_RE.match(line) or _LIST_RE.match(line))
+
+
+def setext_h2_titles(text: str) -> list[str]:
+    """Return level-2 setext heading texts that are top-level paragraphs.
+
+    A dash underline turns the preceding paragraph into an h2. Lines that only
+    contain the placeholder left by a removed code or HTML block end a paragraph
+    instead of becoming heading text. A paragraph that lazily continues a list
+    item or block quote is not a top-level heading, matching ATX headings that
+    begin with a list marker or quote marker.
+    """
+    titles: list[str] = []
+    para: list[str] = []
+    block: str | None = None
+    after_blank = False
+
+    def end_paragraph() -> None:
+        nonlocal para, block
+        para = []
+        if block == "para":
+            block = None
+
+    for line in text.split("\n"):
+        if _blank_line(line):
+            end_paragraph()
+            after_blank = True
+            continue
+
+        if block == "para" and para and _dash_setext_underline(line):
+            titles.append(" ".join(part.strip() for part in para))
+            para = []
+            block = None
+            after_blank = False
+            continue
+        if block == "para" and para and _equals_setext_underline(line):
+            para = []
+            block = None
+            after_blank = False
+            continue
+
+        if _removed_block_line(line):
+            if block in ("list", "quote"):
+                after_blank = False
+                continue
+            end_paragraph()
+            block = None
+            after_blank = False
+            continue
+
+        if block in ("list", "quote"):
+            if after_blank and _indent_width(line) < 4 and not _starts_quote_or_list(line):
+                block = None
+            else:
+                after_blank = False
+                continue
+
+        after_blank = False
+        if _starts_quote_or_list(line):
+            block = "quote" if _QUOTE_RE.match(line) else "list"
+            para = []
+            continue
+        if _indent_width(line) < 4 and (
+            _ATX_RE.match(line) or _THEMATIC_RE.match(line) or _fence_open(line)
+        ):
+            block = None
+            para = []
+            continue
+        if block == "para":
+            para.append(line)
+        else:
+            block = "para"
+            para = [line]
+    return titles
+
+
 def has_heading(text: str, heading: str) -> bool:
     # CommonMark ATX headings may be indented by up to three spaces, and the
     # opening # sequence may be followed by spaces or tabs.
     hashes, title = heading.split(" ", 1)
-    return bool(re.search(rf"(?m)^ {{0,3}}{re.escape(hashes)}[ \t]+{re.escape(title)}(?:\s|$)", text))
+    if re.search(rf"(?m)^ {{0,3}}{re.escape(hashes)}[ \t]+{re.escape(title)}(?:\s|$)", text):
+        return True
+    if len(hashes) != 2:
+        return False
+    pattern = re.compile(rf"{re.escape(title)}(?:\s|$)")
+    return any(pattern.match(candidate) for candidate in setext_h2_titles(text))
 
 
 def read_markdown(path: Path) -> tuple[str | None, str | None]:
@@ -635,7 +736,9 @@ def _lint(argv: list[str] | None = None) -> int:
 
     rules = texts["RULES.md"]
     if (root / "RULES.md").is_file() and not any("RULES.md" in e and ("not valid" in e or e.startswith("cannot read")) for e in errors):
-        if not re.search(r"(?m)^ {0,3}##[ \t]+R-", rules):
+        if not re.search(r"(?m)^ {0,3}##[ \t]+R-", rules) and not any(
+            re.match(r"R-", title) for title in setext_h2_titles(rules)
+        ):
             warnings.append("RULES.md has no numbered rule yet (G0 can pass, G3 cannot)")
 
     workflow = texts["WORKFLOW.md"]

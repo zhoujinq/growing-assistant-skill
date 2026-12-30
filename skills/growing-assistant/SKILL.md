@@ -7,7 +7,7 @@ description: >
   workflows, evals), runs one real workflow end-to-end, then turns corrections into rules
   and eval cases so the next run is better. Trigger: build my own assistant, personal AI,
   growing assistant, 会成长的数字助手, 个人助手, 助理工作流.
-version: 0.1.0
+version: 0.1.1
 last_updated: 2026-11-19
 license: MIT
 ---

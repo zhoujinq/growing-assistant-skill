@@ -99,6 +99,6 @@ The skill keeps those three ideas, but strips the course-specific parts (email, 
 
 ## Status
 
-`v0.1.0` — the smallest loop that works. No platform, no database server, no multi-agent ceremony.
+`v0.1.1` — the smallest loop that works. No platform, no database server, no multi-agent ceremony.
 
 MIT. PRs welcome, but keep the loop small.
